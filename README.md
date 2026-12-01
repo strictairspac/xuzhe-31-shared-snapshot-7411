@@ -111,6 +111,49 @@ API 网关 `http://127.0.0.1:18270`。直接后端端口为 `19270`，数据库�
 - 开发时可以用 `docker compose up -d --build backend worker` 单独迭代 Python 服务。BI 或其他下游可读取导出的 JSON。
 - 停止并清除本次演示数据使用 `docker compose down -v --remove-orphans`。
 
+## 现场补测录入与交班（序号化批次）
+
+补测以「批号 + 测点 + 序号」为单位提交，读数与撤点共用同一点的序号空间，基准建册占用序号 `0`，现场序号从 `1` 开始。入库规则全部在 PostgreSQL 单事务内保证，并以按点咨询锁和 `(point, seq)` 唯一约束兜底并发：
+
+1. **乱序到达、旧读数不复活撤点**：补测可乱序，取各点最大序号为最新；某点已撤点后，序号不更新的旧读数整批退回，测点不会被加回。
+2. **同批重试幂等、换内容整批退回**：同批号且校验和相同直接返回既有批次（`idempotent=true`，不重复入库）；同批号内容不一致返回 `409` 并保留先入库内容。
+3. **同点同序号先入库者胜**：不同批号在同一点同一序号报出不同内容时，只认先入库批次，后到者 `422` 整批退回；并发提交结论一致。
+4. **退回批次连其他点也不生效**：任一事件校验失败，整批事件随事务回滚，仅在 `ingest_batches` 留下 `rejected` 留痕与原因。
+5. **交班快照边界固定**：`/api/ingest/handoff` 在 `REPEATABLE READ` 事务中 `pg_export_snapshot()`，由第二个独立连接 `SET TRANSACTION SNAPSHOT` 复核一致；按开始时已入库的完整批次取各点最新序号，并标注在册测点来源批次，期间补测照常接收但不影响本快照。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| POST | `/api/ingest/batches` | operator/admin | 提交补测批次；201 新入库、200 幂等重试、409 批号换内容、422 整批退回 |
+| GET | `/api/ingest/batches` | 全部登录用户 | 批次留痕（含 accepted/rejected 与退回原因） |
+| GET | `/api/ingest/batches/{batch_no}` | 全部登录用户 | 单批次详情与校验和 |
+| GET | `/api/ingest/points` | 全部登录用户 | 各点当前最新序号事件与在册标记 |
+| POST | `/api/ingest/handoff` | operator/admin | 生成交班快照，标注在册测点来源批次 |
+
+补测请求体示例：
+
+```json
+{
+  "batch_no": "FIELD-B07",
+  "readings": [
+    {"point": "S1", "seq": 3, "load_kg": 968, "limit_kg": 950}
+  ],
+  "withdraw": [
+    {"point": "S2", "seq": 1}
+  ]
+}
+```
+
+启动并执行 `python -m scripts.seed_demo` 后，演示库会建基准册（S1、S2、G1）并乱序补入 `FIELD-B03`、`FIELD-B01`，可直接观察「先到高序号生效、S2 撤点保留在册、S3 非在册」的交班结果。
+
+## 测试
+
+```bash
+cd backend
+python -m pytest tests/
+```
+
+测试覆盖乱序与撤点不复活、幂等与换内容退回、同点同序号先入库者胜、整批退回隔离、真实多线程并发竞争，以及交班快照在补测并发写入下的跨连接一致性（需一个可连通的 PostgreSQL，连接变量见 `tests/conftest.py`）。
+
 ## 许可证
 
 本批项目使用 MIT License，见 LICENSE。
